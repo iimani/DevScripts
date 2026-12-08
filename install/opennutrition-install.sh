@@ -40,13 +40,10 @@ UPLOAD_DIR=/opt/opennutrition_data/uploads
 APP_URL=http://${LOCAL_IP}:3000
 TRUST_PROXY=false
 REGISTRATION_OPEN=true
-OFF_USER_AGENT=openNutrition (self-hosted; admin@example.com)
+OFF_USER_AGENT="openNutrition (self-hosted; admin@example.com)"
 EOF
 chmod 600 /opt/opennutrition_data/.env
-set -a
-source /opt/opennutrition_data/.env
-set +a
-$STD npm run db:seed
+DATABASE_URL="postgres://opennutrition:${PG_DB_PASS}@localhost:5432/opennutrition" $STD npm run db:seed
 msg_ok "Configured openNutrition"
 
 msg_info "Creating Service"
