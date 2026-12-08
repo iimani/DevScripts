@@ -1,0 +1,53 @@
+{
+  "name": "openNutrition",
+  "slug": "opennutrition",
+  "categories": [
+    24
+  ],
+  "date_created": "2026-12-08",
+  "type": "ct",
+  "platforms": ["pve"],
+  "updateable": true,
+  "privileged": false,
+  "interface_port": 3000,
+  "documentation": "https://github.com/DuarteSantos8/openNutrition/blob/main/docs/SELF_HOSTING.md",
+  "website": "https://github.com/DuarteSantos8/openNutrition",
+  "repository": "https://github.com/DuarteSantos8/openNutrition",
+  "architectures": [
+    "amd64"
+  ],
+  "logo": "https://cdn.jsdelivr.net/gh/DuarteSantos8/openNutrition@main/assets/logo/opennutrition-icon-512.png",
+  "description": "openNutrition is a self-hosted food, supplement and body-weight tracker, the sister app of openGym. It has a barcode scanner backed by Open Food Facts, a built-in food database, optional AI meal photo analysis and Android and iPhone apps that sync with the server.",
+  "install_methods": [
+    {
+      "type": "default",
+      "script": "ct/opennutrition.sh",
+      "config_path": "/opt/opennutrition_data/.env",
+      "resources": {
+        "cpu": 2,
+        "ram": 4096,
+        "hdd": 8,
+        "os": "Debian",
+        "version": "13"
+      }
+    }
+  ],
+  "default_credentials": {
+    "username": null,
+    "password": null
+  },
+  "notes": [
+    {
+      "text": "Create your account right away: the first one becomes the admin. Registration is open; set REGISTRATION_OPEN=false in /opt/opennutrition_data/.env if others can reach the server.",
+      "type": "warning"
+    },
+    {
+      "text": "Passkeys, the barcode camera and push need HTTPS on a hostname. Behind a reverse proxy set APP_URL and TRUST_PROXY=true in /opt/opennutrition_data/.env, then run systemctl restart opennutrition. Passkeys are bound to APP_URL.",
+      "type": "info"
+    },
+    {
+      "text": "Open Food Facts asks every server to identify itself: put your contact in OFF_USER_AGENT in /opt/opennutrition_data/.env.",
+      "type": "info"
+    }
+  ]
+}
