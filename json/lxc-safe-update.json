@@ -15,7 +15,7 @@
   "website": "https://community-scripts.org",
   "repository": null,
   "logo": "https://cdn.jsdelivr.net/gh/selfhst/icons@main/webp/proxmox.webp",
-  "description": "Updates the app in one LXC on a Proxmox VE host, checks that it still answers as it did before, and restores the backup taken just before if the update or the check fails.",
+  "description": "Updates the app in one LXC on a Proxmox VE host, checks that it still answers as it did before, and restores the backup taken just before if the update or the check fails. It can also run on a weekly schedule for several LXCs and notify you through Proxmox when one fails.",
   "install_methods": [
     {
       "type": "default",
@@ -36,11 +36,11 @@
   },
   "notes": [
     {
-      "text": "Run it as root on the node that hosts the LXC. Start with --dry-run: it shows which health check it picked and changes nothing.",
+      "text": "Run it as root on the node that hosts the LXC. Before scheduling an LXC, try --dry-run: it shows which health check it picked and changes nothing.",
       "type": "info"
     },
     {
-      "text": "A failed update is rolled back with a forced restore over the LXC. Files on bind mounts and data kept elsewhere are not rolled back.",
+      "text": "A failed update is rolled back with a forced restore over the LXC; bind mounts and external data are not. Its backups are protected, and it removes its own older ones (keeps 2).",
       "type": "warning"
     },
     {

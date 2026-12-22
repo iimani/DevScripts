@@ -6,16 +6,19 @@
 
 # Updates the app in one Proxmox VE LXC, checks that it still answers, and
 # restores the backup taken just before if it does not. Run it on the node that
-# hosts the LXC; --help has the options and the config file format.
+# hosts the LXC; --help has the options and the config file format. It can also
+# install itself as a cron schedule for several LXCs.
 #
 #   bash -c "$(curl -fsSL .../tools/pve/lxc-safe-update.sh)"
 #   bash -c "$(curl -fsSL .../tools/pve/lxc-safe-update.sh)" -- --dry-run 115
 #
-# A rollback is a forced "pct restore" over the LXC.
+# A rollback is a forced "pct restore" over the LXC. The backups it makes are
+# protected, so no prune job counts them, and it removes its own old ones.
 
 set -uo pipefail
 
 EX_OK=0           # updated and healthy
+EX_SCHEDULE=1     # scheduled run: an LXC failed, was refused or was rolled back
 EX_USAGE=2        # bad command line
 EX_REFUSED=10     # nothing changed: refused, or the pre-check failed
 EX_SKIPPED=11     # nothing changed: the app's update declined to run
@@ -33,6 +36,17 @@ DEFAULT_CONFIG=/etc/lxc-safe-update/checks.conf
 LOG_ROOT="${LSU_LOG_DIR:-/var/log/lxc-safe-update}"
 LOCK_DIR="${LSU_LOCK_DIR:-/run/lock}"
 VZDUMP_CONF="${LSU_VZDUMP_CONF:-/etc/vzdump.conf}"
+SCHEDULE_CONF="${LSU_SCHEDULE_CONF:-/etc/lxc-safe-update/schedule.conf}"
+CRON_FILE="${LSU_CRON_FILE:-/etc/cron.d/lxc-safe-update}"
+INSTALL_PATH="${LSU_INSTALL_PATH:-/usr/local/sbin/lxc-safe-update}"
+JOBS_CFG="${LSU_JOBS_CFG:-/etc/pve/jobs.cfg}"
+TEMPLATE_DIR="${LSU_TEMPLATE_DIR:-/etc/pve/notification-templates/default}"
+VENDOR_TEMPLATES="${LSU_VENDOR_TEMPLATES:-/usr/share/pve-manager/templates/default}"
+LOCK_WAIT="${LSU_LOCK_WAIT:-7200}" # how long a scheduled run waits for a manual one
+
+SELF=${BASH_SOURCE[0]:-} # empty under bash -c
+BACKUP_MARK="lxc-safe-update before update"
+DAY_NAMES=(mon tue wed thu fri sat sun)
 
 STORAGE=""
 CONFIG=""
@@ -40,6 +54,14 @@ UPDATE_TIMEOUT=1800
 HEALTH_TIMEOUT=300
 DRY_RUN=0
 VMID=""
+VMIDS=()
+MODE="" # empty (one LXC, now) | scheduled | install | remove | show
+KEEP=2
+PROTECT=0
+DAYS=""
+RUN_AT=""
+NOTIFY_SUCCESS=0
+STOP=0
 
 RUN_DIR=""
 LOG=""
@@ -94,7 +116,8 @@ usage() {
 Usage: lxc-safe-update.sh [options] [vmid]
 
 Run as root on the Proxmox VE node that hosts the LXC. One LXC per run. On a
-terminal, a missing VMID or backup storage is asked for.
+terminal, a missing VMID or backup storage is asked for; with neither, a menu
+also offers to set up, show or remove a schedule.
 
   --dry-run              detect and run the pre-check, change nothing
   --storage NAME         backup storage; required without a terminal
@@ -102,7 +125,17 @@ terminal, a missing VMID or backup storage is asked for.
                          (default: $DEFAULT_CONFIG)
   --update-timeout SEC   default 1800
   --health-timeout SEC   default 300
+  --keep N               backups of this tool to keep per LXC, default 2
   -h, --help
+
+Schedule:
+  --install-schedule --storage NAME --days LIST --time HH:MM vmid...
+                         LIST is like mon,thu or daily. Also takes --keep,
+                         --config, both timeouts and --notify-success. On a
+                         terminal, without these, it asks. Replaces a schedule.
+  --show-schedule
+  --remove-schedule      logs are kept
+  --scheduled            what cron calls: update the scheduled LXCs in turn
 
 With bash -c "\$(curl ...)", write -- before the options. A failed download
 there runs nothing and exits 0, so for unattended use download the file first.
@@ -120,8 +153,16 @@ for example:
 A rollback does not bring back files on bind or device mounts, or data the app
 keeps elsewhere (external database, network share).
 
-The backup is kept, but it is an ordinary backup of the LXC: a later backup or
-prune job may remove it. Protect it to keep it.
+Backups are made protected, so prune jobs and storage retention neither remove
+them nor count them. After a run that ends updated, declined or rolled back to a
+healthy app, older backups this tool made of that LXC are removed, down to
+--keep. Backups made by anything else are never touched. To keep one of this
+tool's backups for good, change its notes. A storage type that cannot protect
+backups is used as before (unprotected, nothing removed), but not on a schedule.
+
+A scheduled run sends one Proxmox notification when an LXC was rolled back,
+failed, was refused or declined (--notify-success: always), or mails root if
+that is not possible. LXCs on the never list are skipped without one.
 
 Ctrl-C during the update or its health check rolls back; earlier it stops with
 nothing updated; during a rollback it is ignored. A lost SSH session does not
@@ -130,11 +171,13 @@ down, starts no restore and prints the manual command (exit 40).
 
 Exit codes:
   0 updated            10 refused / pre-check failed   11 update declined itself
+  1 scheduled run: an LXC failed, was refused or was rolled back
   12 app not back after the backup                     20 backup failed
   30 rolled back       31 rolled back, still unhealthy 40 ROLLBACK FAILED
   130 interrupted or cancelled before the update       2 bad command line
 
 Logs: /var/log/lxc-safe-update/<vmid>-<time>-<pid>/
+      /var/log/lxc-safe-update/scheduled-<time>-<pid>.log and cron.log
 USAGE
 }
 
@@ -156,6 +199,9 @@ finish() { # code message
     *) SAY_COLOR=$YW ;;
     esac
   fi
+  case "$1" in
+  "$EX_OK" | "$EX_SKIPPED" | "$EX_ROLLED_BACK") prune_own_backups ;;
+  esac
   say "RESULT: $2 (vmid $VMID, exit $1${RUN_DIR:+, logs in $RUN_DIR})"
   exit "$1"
 }
@@ -181,7 +227,8 @@ on_interrupt() { # [TERM]
 shielded() { # outfile command...
   local out=$1 rc
   shift
-  setsid -w env --default-signal=HUP,INT,QUIT,PIPE "$@" </dev/null >>"$out" 2>&1 9>&- &
+  # The lock descriptors must not live on in what a started LXC leaves running.
+  setsid -w env --default-signal=HUP,INT,QUIT,PIPE "$@" </dev/null >>"$out" 2>&1 7>&- 8>&- 9>&- &
   CHILD_PID=$!
   # An interrupt that arrived before there was a child to pass it to.
   ((FORWARD_INT && INTERRUPTED)) && kill -TERM "$CHILD_PID" 2>/dev/null
@@ -371,17 +418,13 @@ read_config() {
   done <"$file"
 }
 
-preflight() {
+can_protect() { # storage type
+  [[ "$1" =~ ^(dir|nfs|cifs|cephfs|btrfs|glusterfs|pbs)$ ]]
+}
+
+# Refuses an LXC that could not be updated and restored safely.
+check_lxc() {
   local conf why
-  [[ "$(id -u)" == 0 ]] || refuse "must run as root"
-  command -v pveversion >/dev/null 2>&1 || refuse "this is not a Proxmox VE node"
-  [[ -n "$(ct_status)" ]] || refuse "LXC $VMID does not exist on this node"
-
-  local lock=$LOCK_DIR/lxc-safe-update-$VMID.lock
-  (umask 077 && : >>"$lock") || refuse "cannot create the lock file"
-  exec 9>>"$lock" || refuse "cannot open the lock file"
-  flock -n 9 || refuse "another lxc-safe-update run is active for $VMID"
-
   read_config
 
   [[ "$(ct_status)" == running ]] || refuse "LXC $VMID is not running"
@@ -400,10 +443,6 @@ preflight() {
 
   ct_exec test -x /usr/bin/update || refuse "$VMID has no /usr/bin/update"
 
-  pvesm status --storage "$STORAGE" --content backup 2>/dev/null |
-    awk -v s="$STORAGE" '$1 == s && $3 == "active" {found = 1} END {exit !found}' ||
-    refuse "backup storage '$STORAGE' is not available"
-
   OSTYPE_CT=$(conf_get "$conf" ostype)
   UNPRIVILEGED=0
   [[ "$(conf_get "$conf" unprivileged)" == 1 ]] && UNPRIVILEGED=1
@@ -414,6 +453,57 @@ preflight() {
   NET_NAME=${NET_NAME:-eth0}
   # The MAC is how a rollback knows it is still the same LXC.
   [[ -n "$HWADDR" ]] || refuse "$VMID has no net0 MAC address"
+}
+
+storage_type() { # prints the type of an active backup storage
+  pvesm status --storage "$1" --content backup 2>/dev/null |
+    awk -v s="$1" '$1 == s && $3 == "active" {print $2; exit}'
+}
+
+preflight() {
+  local type
+  [[ "$(id -u)" == 0 ]] || refuse "must run as root"
+  command -v pveversion >/dev/null 2>&1 || refuse "this is not a Proxmox VE node"
+  [[ -n "$(ct_status)" ]] || refuse "LXC $VMID does not exist on this node"
+
+  local lock=$LOCK_DIR/lxc-safe-update-$VMID.lock
+  (umask 077 && : >>"$lock") || refuse "cannot create the lock file"
+  exec 9>>"$lock" || refuse "cannot open the lock file"
+  flock -n 9 || refuse "another lxc-safe-update run is active for $VMID"
+  # Manual runs share this lock; a scheduled run holds it alone, for its LXCs too.
+  if [[ -z "${LSU_IN_SCHEDULE:-}" ]]; then
+    lock=$LOCK_DIR/lxc-safe-update.lock
+    (umask 077 && : >>"$lock") || refuse "cannot create the lock file"
+    exec 8>>"$lock" || refuse "cannot open the lock file"
+    flock -s -n 8 || refuse "a scheduled lxc-safe-update run is active"
+  fi
+
+  check_lxc
+
+  type=$(storage_type "$STORAGE")
+  [[ -n "$type" ]] || refuse "backup storage '$STORAGE' is not available"
+  if can_protect "$type"; then
+    PROTECT=1
+  elif [[ -n "${LSU_IN_SCHEDULE:-}" ]]; then
+    refuse "storage '$STORAGE' ($type) cannot protect backups, so retention could remove other backups"
+  else
+    say "WARNING: storage '$STORAGE' ($type) cannot protect backups: this one counts in its retention"
+  fi
+}
+
+# Prints why an LXC would be refused; nothing if it would not.
+check_as() { # vmid rundir
+  local VMID=$1 RUN_DIR=$2 LOG=""
+  check_lxc
+}
+
+why_refused() { # vmid
+  local dir out
+  dir=$(mktemp -d) || return 1
+  if ! out=$(check_as "$1" "$dir" 2>&1); then
+    sed -n 's/^RESULT: NOTHING CHANGED - \(.*\) (vmid .*/\1/p' <<<"$out"
+  fi
+  rm -rf "$dir"
 }
 
 # ---------------------------------------------------------- health check ----
@@ -709,9 +799,11 @@ do_backup() {
   local before rc=0 log=$RUN_DIR/vzdump.log
   before=$(list_backups)
   say "Backing up $VMID to '$STORAGE' (stop mode, the LXC is down while it runs)"
+  local protect=()
+  ((PROTECT)) && protect=(--protected 1)
   FORWARD_INT=1
   shielded "$log" vzdump "$VMID" --mode stop --storage "$STORAGE" --compress zstd --remove 0 --stdexcludes 0 \
-    --notes-template "{{guestname}} - lxc-safe-update before update ${RUN_DIR##*/}" || rc=$?
+    --notes-template "{{guestname}} - $BACKUP_MARK ${RUN_DIR##*/}" "${protect[@]}" || rc=$?
   FORWARD_INT=0
   if ((rc == 0)) && ! BACKUP_VOLID=$(backup_volid_from_log "$log" "$before"); then
     say "vzdump reported success, but its archive cannot be identified on '$STORAGE'"
@@ -724,6 +816,39 @@ do_backup() {
     finish "$EX_BACKUP" "BACKUP FAILED, nothing updated - see $log"
   fi
   say "Backup: $BACKUP_VOLID"
+}
+
+# Removes this tool's older backups of this LXC, down to KEEP. They are found by
+# the notes it gave them; the one of this run always stays.
+prune_own_backups() {
+  local json old volid api
+  [[ -n "$BACKUP_VOLID" ]] && ((PROTECT)) || return 0
+  api=/nodes/localhost/storage/$STORAGE/content
+  if ! json=$(pvesh get "$api" --content backup --vmid "$VMID" --output-format json 2>>"$LOG") ||
+    ! old=$(perl -MJSON::PP -e '
+      my ($vmid, $keep, $current, $mark) = @ARGV;
+      my $list = decode_json(do { local $/; <STDIN> });
+      my @own = grep {
+        ($_->{vmid} // "") eq $vmid && ($_->{notes} // "") =~ / - \Q$mark\E \Q$vmid\E-\d{8}-\d{6}-\d+\s*\z/
+      } @$list;
+      my $left = $keep - 1;
+      for (sort { $b->{ctime} <=> $a->{ctime} } @own) {
+        next if $_->{volid} eq $current;
+        if ($left > 0) { $left--; next }
+        print "$_->{volid}\n";
+      }' "$VMID" "$KEEP" "$BACKUP_VOLID" "$BACKUP_MARK" <<<"$json" 2>>"$LOG"); then
+    say "WARNING: cannot list the backups on '$STORAGE'; old ones of this tool were not removed"
+    return 0
+  fi
+  while IFS= read -r volid; do
+    [[ -n "$volid" ]] || continue
+    if pvesh set "$api/$volid" --protected 0 >>"$LOG" 2>&1 && pvesm free "$volid" >>"$LOG" 2>&1; then
+      say "Removed an older backup of this tool: $volid"
+    else
+      pvesh set "$api/$volid" --protected 1 >>"$LOG" 2>&1
+      say "WARNING: could not remove the older backup $volid"
+    fi
+  done <<<"$old"
 }
 
 # ---------------------------------------------------------------- update ----
@@ -920,8 +1045,473 @@ ask_missing() {
 confirm_run() {
   ((ASKED && ! DRY_RUN)) || return 0
   whiptail --backtitle "$BACKTITLE" --title "$TITLE" --defaultno --yesno \
-    "Update the app in LXC $VMID?\n\nIt is backed up to '$STORAGE' first and is down while the backup runs. If the update or the health check fails, that backup is restored over the LXC." 14 70 ||
+    "Update the app in LXC $VMID?\n\nIt is backed up to '$STORAGE' first and is down while the backup runs. If the update or the health check fails, that backup is restored over the LXC.\n\nThis tool's older backups of it are removed, keeping $KEEP." 16 70 ||
     cancelled
+}
+
+# -------------------------------------------------------------- schedule ----
+
+require_node() {
+  if [[ "$(id -u)" != 0 ]] || ! command -v pveversion >/dev/null 2>&1; then
+    echo "NOTHING CHANGED - run this as root on a Proxmox VE node" >&2
+    exit "$EX_REFUSED"
+  fi
+}
+
+# Minutes since Monday 00:00 (local time) at which this node's enabled vzdump
+# jobs start, one per line. Fails if a schedule cannot be read.
+backup_starts() {
+  local schedule after json starts now i
+  [[ -e "$JOBS_CFG" ]] || return 0
+  [[ -r "$JOBS_CFG" ]] || return 1
+  now=$(date +%s)
+  while IFS= read -r schedule; do
+    after=$now
+    # 100 events a call (the API's limit), until a week is covered.
+    for ((i = 0; i < 25; i++)); do
+      json=$(pvesh get /cluster/jobs/schedule-analyze --schedule "$schedule" \
+        --starttime "$after" --iterations 100 --output-format json 2>/dev/null) || return 1
+      starts=$(perl -MJSON::PP -e '
+        my $last = 0;
+        for (@{ decode_json(do { local $/; <STDIN> }) }) {
+          my (undef, $min, $hour, undef, undef, undef, $wday) = localtime($_->{timestamp});
+          print(((($wday + 6) % 7) * 1440 + $hour * 60 + $min), "\n");
+          $last = $_->{timestamp};
+        }
+        print "last $last\n";' <<<"$json") || return 1
+      after=$(sed -n 's/^last //p' <<<"$starts")
+      grep -v '^last ' <<<"$starts"
+      ((after > 0 && after < now + 604800)) || break
+    done
+  done < <(awk -v node="$(hostname -s 2>/dev/null)" '
+    function flush() { if (job && on && schedule != "" && (only == "" || only == node)) print schedule }
+    /^[^ \t]/ { flush(); job = ($1 == "vzdump:"); on = 1; schedule = ""; only = "" }
+    /^[ \t]+schedule[ \t]/ { sub(/^[ \t]+schedule[ \t]+/, ""); schedule = $0 }
+    /^[ \t]+enabled[ \t]+0/ { on = 0 }
+    /^[ \t]+node[ \t]/ { only = $2 }
+    END { flush() }' "$JOBS_CFG")
+}
+
+day_index() { # name
+  local i
+  for i in "${!DAY_NAMES[@]}"; do
+    [[ "${DAY_NAMES[i]}" != "$1" ]] || {
+      echo "$i"
+      return 0
+    }
+  done
+  return 1
+}
+
+hhmm() { printf '%02d:%02d' $(($1 / 60 % 24)) $(($1 % 60)); }
+
+# Prints the first chosen day whose run would start less than two hours after a
+# backup job does. $1 minute of the day, $2 days "mon,thu", $3 backup_starts.
+conflict() {
+  local day start at diff
+  for day in ${2//,/ }; do
+    at=$(($(day_index "$day") * 1440 + $1))
+    for start in $3; do
+      diff=$(((at - start + 10080) % 10080))
+      ((diff < 120)) || continue
+      echo "$day $(hhmm "$1") is $diff minutes after a backup job starting ${DAY_NAMES[start / 1440]} $(hhmm $((start % 1440)))"
+      return 0
+    done
+  done
+  return 1
+}
+
+# The first time from $1 on, in 15 minute steps, clear of every backup job.
+free_time() { # minute days starts
+  local i at
+  for ((i = 0; i < 96; i++)); do
+    at=$((($1 + i * 15) % 1440))
+    conflict "$at" "$2" "$3" >/dev/null || {
+      hhmm "$at"
+      return 0
+    }
+  done
+  return 1
+}
+
+minutes() { # HH:MM
+  echo $((10#${1%:*} * 60 + 10#${1#*:}))
+}
+
+# Sets DAYS to a clean list in week order, or fails.
+clean_days() { # "mon,thu" | daily
+  local list=${1,,} day out=""
+  [[ "$list" != daily ]] || list=mon,tue,wed,thu,fri,sat,sun
+  for day in ${list//,/ }; do day_index "$day" >/dev/null || return 1; done
+  for day in "${DAY_NAMES[@]}"; do
+    [[ ",$list," != *",$day,"* ]] || out+=${out:+,}$day
+  done
+  [[ -n "$out" ]] && DAYS=$out
+}
+
+valid_time() { [[ "$1" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]]; }
+
+check_time_against_backups() {
+  local starts why other
+  if ! starts=$(backup_starts); then
+    echo "WARNING: could not read the backup job times; check that $RUN_AT is clear of them"
+    return 0
+  fi
+  why=$(conflict "$(minutes "$RUN_AT")" "$DAYS" "$starts") || return 0
+  other=$(free_time "$(minutes "$RUN_AT")" "$DAYS" "$starts") || other=""
+  echo "WARNING: $why.${other:+ A clear time: $other}"
+}
+
+write_templates() {
+  mkdir -p "$TEMPLATE_DIR" 2>/dev/null || return 1
+  # shellcheck disable=SC2016 # handlebars, not shell
+  [[ -s "$TEMPLATE_DIR/lxc-safe-update-subject.txt.hbs" ]] ||
+    echo '{{subject}}' >"$TEMPLATE_DIR/lxc-safe-update-subject.txt.hbs" || return 1
+  [[ -s "$TEMPLATE_DIR/lxc-safe-update-body.txt.hbs" ]] ||
+    echo '{{body}}' >"$TEMPLATE_DIR/lxc-safe-update-body.txt.hbs"
+}
+
+# Through the Proxmox notification system (PVE 8.1+), else mail to root. Never
+# fails, and runs only after every LXC is done.
+notify() { # severity subject body
+  local api=inline mail
+  # PVE 8.2 replaced inline title and body by named template files.
+  if [[ -d "$VENDOR_TEMPLATES" ]] && write_templates; then
+    api=named
+  fi
+  # shellcheck disable=SC2016 # perl, not shell
+  if timeout 60 perl -e '
+    use strict;
+    use warnings;
+    require PVE::Notify;
+    eval { require PVE::Cluster; PVE::Cluster::cfs_update() };
+    my ($api, $severity, $subject, $body) = @ARGV;
+    my $data = eval { PVE::Notify::common_template_data() } || {};
+    $data->{subject} = $subject;
+    $data->{body} = $body;
+    my $fields = { type => "lxc-safe-update" };
+    $fields->{hostname} = $data->{hostname} if defined $data->{hostname};
+    my @what = $api eq "named" ? ("lxc-safe-update") : ("{{subject}}", "{{body}}");
+    PVE::Notify::notify($severity, @what, $data, $fields);
+  ' "$api" "$1" "$2" "$3" >>"$LOG" 2>&1 7>&- 8>&-; then
+    say "Notification sent"
+    return 0
+  fi
+  mail=$(command -v sendmail || command -v proxmox-mail-forward)
+  if [[ -n "$mail" ]] &&
+    printf 'To: root\nSubject: %s\n\n%s\n' "$2" "$3" |
+    if [[ "$mail" == *sendmail ]]; then
+      timeout 60 "$mail" root
+    else
+      timeout 60 "$mail"
+    fi >>"$LOG" 2>&1 7>&- 8>&-; then
+    say "No Proxmox notification possible; mailed root instead"
+    return 0
+  fi
+  say "WARNING: could not send a notification: $2"
+  return 0
+}
+
+schedule_value() { sed -n "s/^$1=//p" "$SCHEDULE_CONF" 2>/dev/null | head -n1; }
+
+load_schedule() {
+  local id
+  [[ -r "$SCHEDULE_CONF" ]] || return 1
+  STORAGE=$(schedule_value STORAGE)
+  CONFIG=$(schedule_value CONFIG)
+  DAYS=$(schedule_value DAYS)
+  RUN_AT=$(schedule_value TIME)
+  KEEP=$(schedule_value KEEP)
+  UPDATE_TIMEOUT=$(schedule_value UPDATE_TIMEOUT)
+  HEALTH_TIMEOUT=$(schedule_value HEALTH_TIMEOUT)
+  NOTIFY_SUCCESS=$(schedule_value NOTIFY_SUCCESS)
+  read -r -a VMIDS <<<"$(schedule_value VMIDS)"
+  [[ "$STORAGE" =~ ^[A-Za-z][A-Za-z0-9._-]*$ && "$KEEP" =~ ^[1-9][0-9]?$ &&
+    "$UPDATE_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ && "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ]] || return 1
+  ((${#VMIDS[@]})) || return 1
+  for id in "${VMIDS[@]}"; do [[ "$id" =~ ^[1-9][0-9]{2,8}$ ]] || return 1; done
+}
+
+# Writes stdin to a file in one step.
+put_file() { # path mode
+  local tmp
+  mkdir -p "${1%/*}" && tmp=$(mktemp "${1%/*}/.lsu.XXXXXX") || return 1
+  if cat >"$tmp" && chmod "$2" "$tmp" && mv -f "$tmp" "$1"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# The script as it is running, from its file or from bash -c.
+own_text() {
+  local text=""
+  if [[ -n "${BASH_EXECUTION_STRING:-}" ]]; then
+    text=$BASH_EXECUTION_STRING
+  elif [[ -f "$SELF" ]]; then
+    text=$(cat "$SELF")
+  fi
+  [[ "$text" == '#!'* ]] || return 1
+  printf '%s\n' "$text"
+}
+
+install_schedule() {
+  local id why type text day cron_days=""
+  require_node
+  clean_days "$DAYS" || {
+    echo "NOTHING CHANGED - bad --days '$DAYS'" >&2
+    exit "$EX_USAGE"
+  }
+  if [[ -n "$CONFIG" ]]; then
+    CONFIG=$(readlink -f -- "$CONFIG") && [[ -r "$CONFIG" ]] || {
+      echo "NOTHING CHANGED - cannot read the config file" >&2
+      exit "$EX_REFUSED"
+    }
+  fi
+  type=$(storage_type "$STORAGE")
+  can_protect "$type" || {
+    echo "NOTHING CHANGED - storage '$STORAGE' is not available or cannot protect backups" >&2
+    exit "$EX_REFUSED"
+  }
+  for id in "${VMIDS[@]}"; do
+    if [[ -z "$(VMID=$id ct_status)" ]]; then
+      why="it does not exist on this node"
+    else
+      why=$(why_refused "$id")
+    fi
+    [[ -z "$why" ]] || {
+      echo "NOTHING CHANGED - LXC $id would be refused: $why" >&2
+      exit "$EX_REFUSED"
+    }
+  done
+  text=$(own_text) || {
+    echo "NOTHING CHANGED - cannot read this script to install it; download it to a file and run that" >&2
+    exit "$EX_REFUSED"
+  }
+  for day in ${DAYS//,/ }; do
+    cron_days+=${cron_days:+,}$(($(day_index "$day") + 1))
+  done
+
+  # The cron entry goes last, so a failure leaves nothing that would run.
+  install_failed() {
+    echo "FAILED to install the schedule" >&2
+    exit "$EX_REFUSED"
+  }
+  mkdir -p "$LOG_ROOT" || install_failed
+  printf '%s\n' "$text" | put_file "$INSTALL_PATH" 755 || install_failed
+  put_file "$SCHEDULE_CONF" 600 <<CONF || install_failed
+# lxc-safe-update schedule; change it with --install-schedule
+VMIDS=${VMIDS[*]}
+STORAGE=$STORAGE
+DAYS=$DAYS
+TIME=$RUN_AT
+KEEP=$KEEP
+CONFIG=$CONFIG
+UPDATE_TIMEOUT=$UPDATE_TIMEOUT
+HEALTH_TIMEOUT=$HEALTH_TIMEOUT
+NOTIFY_SUCCESS=$NOTIFY_SUCCESS
+CONF
+  put_file "$CRON_FILE" 644 <<CRON || install_failed
+# lxc-safe-update schedule; remove it with --remove-schedule
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+$((10#${RUN_AT#*:})) $((10#${RUN_AT%:*})) * * $cron_days root $INSTALL_PATH --scheduled >>$LOG_ROOT/cron.log 2>&1
+CRON
+  write_templates || echo "WARNING: cannot write $TEMPLATE_DIR; notifications will be retried at run time"
+  check_time_against_backups
+  echo "Schedule installed: LXC ${VMIDS[*]} on $DAYS at $RUN_AT, backups to '$STORAGE' (keep $KEEP)"
+  echo "Script: $INSTALL_PATH  Logs: $LOG_ROOT"
+}
+
+remove_schedule() {
+  require_node
+  if [[ ! -e "$CRON_FILE" && ! -e "$SCHEDULE_CONF" ]]; then
+    echo "No schedule installed"
+    return 0
+  fi
+  rm -f "$CRON_FILE" "$SCHEDULE_CONF" "$INSTALL_PATH" \
+    "$TEMPLATE_DIR/lxc-safe-update-subject.txt.hbs" "$TEMPLATE_DIR/lxc-safe-update-body.txt.hbs" || {
+    echo "FAILED to remove the schedule" >&2
+    exit "$EX_REFUSED"
+  }
+  echo "Schedule removed; logs are kept in $LOG_ROOT"
+}
+
+show_schedule() {
+  local last
+  require_node
+  if ! load_schedule; then
+    [[ -e "$CRON_FILE" || -e "$SCHEDULE_CONF" ]] &&
+      echo "The schedule in $SCHEDULE_CONF is incomplete; set it up again" && return 0
+    echo "No schedule installed"
+    return 0
+  fi
+  cat <<SHOW
+LXCs:    ${VMIDS[*]}
+When:    $DAYS at $RUN_AT
+Storage: $STORAGE (keep $KEEP backups per LXC)
+Notify:  $( ((NOTIFY_SUCCESS)) && echo "every run" || echo "only when something went wrong")
+Cron:    $(grep -- '--scheduled' "$CRON_FILE" 2>/dev/null || echo "MISSING - set the schedule up again")
+SHOW
+  check_time_against_backups
+  last=$(find "$LOG_ROOT" -maxdepth 1 -name 'scheduled-*.log' 2>/dev/null | sort | tail -n1)
+  [[ -z "$last" ]] || {
+    echo "Last run ($last):"
+    tail -n 15 "$last"
+  }
+}
+
+# One LXC after another, each in its own process exactly like a manual run.
+run_scheduled() {
+  local id rc out result state body="" failed=0 declined=0 config=() lock
+  require_node
+  mkdir -p "$LOG_ROOT" || exit "$EX_REFUSED"
+  LOG=$LOG_ROOT/scheduled-$(date +%Y%m%d-%H%M%S)-$$.log
+  if ! load_schedule; then
+    say "NOTHING CHANGED - no usable schedule in $SCHEDULE_CONF"
+    notify error "lxc-safe-update: scheduled run did not start" "No usable schedule in $SCHEDULE_CONF"
+    exit "$EX_SCHEDULE"
+  fi
+
+  lock=$LOCK_DIR/lxc-safe-update
+  (umask 077 && : >>"$lock.lock" && : >>"$lock-scheduled.lock") || exit "$EX_REFUSED"
+  exec 7>>"$lock-scheduled.lock" 8>>"$lock.lock" || exit "$EX_REFUSED"
+  if ! flock -n 7 || ! flock -w "$LOCK_WAIT" 8; then
+    say "NOTHING CHANGED - another lxc-safe-update run is still active"
+    notify error "lxc-safe-update: scheduled run did not start" \
+      "Another lxc-safe-update run was still active. Not updated: ${VMIDS[*]}"
+    exit "$EX_SCHEDULE"
+  fi
+
+  trap '' HUP PIPE
+  trap 'STOP=1' INT TERM QUIT
+  [[ -z "$CONFIG" ]] || config=(--config "$CONFIG")
+  say "Scheduled run: LXC ${VMIDS[*]}, backups to '$STORAGE'"
+  out=$LOG_ROOT/.scheduled-output
+  for id in "${VMIDS[@]}"; do
+    if ((STOP)); then
+      failed=$((failed + 1))
+      say "$id: NOT RUN - the scheduled run was stopped"
+      body+="$id: NOT RUN - the scheduled run was stopped"$'\n'
+      continue
+    fi
+    rc=0
+    LSU_IN_SCHEDULE=1 bash "$SELF" --storage "$STORAGE" "${config[@]}" --keep "$KEEP" \
+      --update-timeout "$UPDATE_TIMEOUT" --health-timeout "$HEALTH_TIMEOUT" "$id" >"$out" 2>&1 </dev/null || rc=$?
+    cat "$out" 2>/dev/null
+    result=$(sed -n 's/^RESULT: //p' "$out" | tail -n1)
+    case "$rc" in
+    "$EX_OK") state=ok ;;
+    "$EX_SKIPPED")
+      state=DECLINED
+      declined=$((declined + 1))
+      ;;
+    *)
+      if ((rc == EX_REFUSED)) && [[ "$result" == *"never-automatic list"* ]]; then
+        state=skipped
+      else
+        state=FAILED
+        failed=$((failed + 1))
+      fi
+      ;;
+    esac
+    say "$id: $state - ${result:-no result, exit $rc}"
+    body+="$id: $state - ${result:-no result, exit $rc}"$'\n'
+  done
+  rm -f "$out"
+
+  say "Done: ${#VMIDS[@]} LXC, $failed failed, $declined declined"
+  body+=$'\n'"Summary log on the node: $LOG"
+  if ((failed)); then
+    notify error "lxc-safe-update: $failed of ${#VMIDS[@]} LXC failed" "$body"
+    exit "$EX_SCHEDULE"
+  elif ((declined)); then
+    notify warning "lxc-safe-update: $declined of ${#VMIDS[@]} LXC declined the update" "$body"
+  elif ((NOTIFY_SUCCESS)); then
+    notify info "lxc-safe-update: all good" "$body"
+  fi
+  exit "$EX_OK"
+}
+
+# The questions of "Set up a schedule". Fills the settings install_schedule reads.
+ask_schedule() {
+  local id status rest type why picked old items=() skipped="" starts free note
+  require_node
+  old=" $(schedule_value VMIDS) "
+  while read -r id status rest; do
+    [[ "$status" == running ]] || continue
+    why=$(why_refused "$id")
+    if [[ -n "$why" ]]; then
+      skipped+="$id ${rest##* }: $why"$'\n'
+    else
+      items+=("$id" "${rest##* }" "$([[ "$old" == *" $id "* ]] && echo ON || echo OFF)")
+    fi
+  done < <(pct list 2>/dev/null)
+  [[ -z "$skipped" ]] ||
+    whiptail --backtitle "$BACKTITLE" --title "$TITLE" --scrolltext --msgbox \
+      "Left out, a run would refuse them:"$'\n\n'"$skipped" 20 76 || cancelled
+  ((${#items[@]})) || {
+    echo "NOTHING CHANGED - no LXC on this node can be updated" >&2
+    exit "$EX_REFUSED"
+  }
+  picked=$(whiptail --backtitle "$BACKTITLE" --title "$TITLE" --separate-output --checklist \
+    "LXCs to update, one after another:" 20 70 12 "${items[@]}" 3>&1 1>&2 2>&3) || cancelled
+  read -r -d '' -a VMIDS <<<"$picked"
+  ((${#VMIDS[@]})) || cancelled
+
+  items=()
+  while read -r id type status rest; do
+    [[ "$status" == active ]] && can_protect "$type" && items+=("$id" "$type")
+  done < <(pvesm status --content backup 2>/dev/null)
+  ((${#items[@]})) || {
+    echo "NOTHING CHANGED - no active storage can hold protected backups" >&2
+    exit "$EX_REFUSED"
+  }
+  STORAGE=$(choose "Select the backup storage:" "${items[@]}") || cancelled
+
+  items=()
+  for id in "${DAY_NAMES[@]}"; do items+=("$id" "" OFF); done
+  picked=$(whiptail --backtitle "$BACKTITLE" --title "$TITLE" --separate-output --checklist \
+    "Days to run on:" 18 50 7 "${items[@]}" 3>&1 1>&2 2>&3) || cancelled
+  clean_days "${picked//$'\n'/,}" || cancelled
+
+  starts=$(backup_starts) || starts=""
+  free=$(free_time 240 "$DAYS" "$starts") || free=04:00
+  note="Time of day (HH:MM, node time):"
+  while :; do
+    RUN_AT=$(whiptail --backtitle "$BACKTITLE" --title "$TITLE" --inputbox "$note" 12 70 "$free" 3>&1 1>&2 2>&3) ||
+      cancelled
+    if ! valid_time "$RUN_AT"; then
+      note="'$RUN_AT' is not a time. Time of day (HH:MM, node time):"
+      continue
+    fi
+    why=$(conflict "$(minutes "$RUN_AT")" "$DAYS" "$starts") || break
+    free=$(free_time "$(minutes "$RUN_AT")" "$DAYS" "$starts") || free=$RUN_AT
+    whiptail --backtitle "$BACKTITLE" --title "$TITLE" --yes-button "Change" --no-button "Keep $RUN_AT" --yesno \
+      "$why.\n\nA clear time would be $free." 12 70 || break
+    note="Time of day (HH:MM, node time):"
+  done
+
+  KEEP=$(whiptail --backtitle "$BACKTITLE" --title "$TITLE" --inputbox \
+    "Backups made by this tool to keep per LXC:" 10 60 "$KEEP" 3>&1 1>&2 2>&3) || cancelled
+  [[ "$KEEP" =~ ^[1-9][0-9]?$ ]] || cancelled
+  NOTIFY_SUCCESS=0
+  whiptail --backtitle "$BACKTITLE" --title "$TITLE" --defaultno --yesno \
+    "Also send a notification when everything went well?" 10 60 && NOTIFY_SUCCESS=1
+  whiptail --backtitle "$BACKTITLE" --title "$TITLE" --yesno \
+    "Update LXC ${VMIDS[*]} on $DAYS at $RUN_AT?\n\nEach is backed up to '$STORAGE' first and is down meanwhile; a failed update is rolled back by restoring over the LXC." 14 70 ||
+    cancelled
+}
+
+# The menu shown when the script is started without saying what to do.
+start_menu() {
+  local action
+  require_node
+  action=$(choose "What do you want to do?" \
+    run "Run once now" \
+    install "Set up a schedule" \
+    show "Show schedule" \
+    remove "Remove schedule") || cancelled
+  [[ "$action" == run ]] || MODE=$action
 }
 
 # ------------------------------------------------------------------ main ----
@@ -932,7 +1522,16 @@ parse_args() {
   while (($#)); do
     case "$1" in
     --dry-run) DRY_RUN=1 ;;
-    --storage | --config | --update-timeout | --health-timeout)
+    --scheduled | --install-schedule | --remove-schedule | --show-schedule)
+      [[ -z "$MODE" ]] || {
+        usage >&2
+        exit "$EX_USAGE"
+      }
+      MODE=${1#--}
+      MODE=${MODE%-schedule}
+      ;;
+    --notify-success) NOTIFY_SUCCESS=1 ;;
+    --storage | --config | --update-timeout | --health-timeout | --keep | --days | --time)
       (($# >= 2)) || {
         usage >&2
         exit "$EX_USAGE"
@@ -948,6 +1547,9 @@ parse_args() {
       --config) CONFIG=$2 ;;
       --update-timeout) UPDATE_TIMEOUT=$2 ;;
       --health-timeout) HEALTH_TIMEOUT=$2 ;;
+      --keep) KEEP=$2 ;;
+      --days) DAYS=$2 ;;
+      --time) RUN_AT=$2 ;;
       esac
       shift
       ;;
@@ -960,16 +1562,58 @@ parse_args() {
       exit "$EX_USAGE"
       ;;
     *)
-      [[ -z "$VMID" && -n "$1" ]] || {
+      [[ -n "$1" ]] || {
         usage >&2
         exit "$EX_USAGE"
       }
-      VMID=$1
+      VMIDS+=("$1")
       ;;
     esac
     shift
   done
-  if [[ -z "$VMID" || -z "$STORAGE" ]] && ! on_terminal; then
+  if [[ "$MODE" != install ]]; then
+    # Only a schedule takes more than one LXC, days or a time.
+    ((${#VMIDS[@]} <= 1)) && [[ -z "$DAYS$RUN_AT" ]] || {
+      usage >&2
+      exit "$EX_USAGE"
+    }
+    VMID=${VMIDS[0]:-}
+  fi
+  [[ "$KEEP" =~ ^[1-9][0-9]?$ ]] || {
+    usage >&2
+    exit "$EX_USAGE"
+  }
+  case "$MODE" in
+  scheduled | remove | show)
+    if [[ -n "$VMID$STORAGE" ]] || ((DRY_RUN)); then
+      usage >&2
+      exit "$EX_USAGE"
+    fi
+    return 0
+    ;;
+  install)
+    ((!DRY_RUN)) || {
+      usage >&2
+      exit "$EX_USAGE"
+    }
+    # With nothing to go on, a terminal is asked instead.
+    if ((${#VMIDS[@]})) || [[ -n "$DAYS$RUN_AT" ]] || ! on_terminal; then
+      if ((${#VMIDS[@]} == 0)) || [[ -z "$STORAGE" || -z "$DAYS" ]] || ! valid_time "$RUN_AT"; then
+        echo "--install-schedule needs --storage, --days, --time HH:MM and VMIDs" >&2
+        usage >&2
+        exit "$EX_USAGE"
+      fi
+      local id
+      for id in "${VMIDS[@]}"; do
+        [[ "$id" =~ ^[1-9][0-9]{2,8}$ ]] || {
+          usage >&2
+          exit "$EX_USAGE"
+        }
+      done
+    fi
+    ;;
+  esac
+  if [[ -z "$MODE" && (-z "$VMID" || -z "$STORAGE") ]] && ! on_terminal; then
     echo "a VMID and --storage NAME are required without a terminal" >&2
     usage >&2
     exit "$EX_USAGE"
@@ -994,11 +1638,33 @@ main() {
     exit "$EX_USAGE"
   }
   parse_args "$@"
+  local asked_to_install=0
+  [[ "$MODE" != install || ${#VMIDS[@]} -gt 0 ]] || asked_to_install=1
   # Every Proxmox command inherits this. With a stricter one, vzdump's
   # unprivileged tar cannot enter its tmpdir, and pct restore and update would
   # create files nobody else can read. Privacy is set on the run directory.
   umask 022
+  [[ "$MODE" == scheduled ]] && run_scheduled
   header_info
+  if [[ -z "$MODE$VMID$STORAGE" ]] && ((!DRY_RUN)) && on_terminal; then
+    start_menu
+    [[ "$MODE" != install ]] || asked_to_install=1
+  fi
+  case "$MODE" in
+  install)
+    ((asked_to_install)) && ask_schedule
+    install_schedule
+    exit "$EX_OK"
+    ;;
+  remove)
+    remove_schedule
+    exit "$EX_OK"
+    ;;
+  show)
+    show_schedule
+    exit "$EX_OK"
+    ;;
+  esac
   if on_terminal; then
     ask_missing
     confirm_run
