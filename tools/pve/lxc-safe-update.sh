@@ -170,6 +170,10 @@ A scheduled run sends one Proxmox notification when an LXC was rolled back,
 failed, was refused or declined (--notify-success: always), or mails root if
 that is not possible. LXCs on the never list are skipped without one.
 
+From PVE 8.1 the backups are made so that vzdump itself reports only failures,
+by mail to root (or the mailto of /etc/vzdump.conf), not to notification
+targets. Before 8.1 it notifies as configured.
+
 Ctrl-C during the update or its health check rolls back; earlier it stops with
 nothing updated; during a rollback it is ignored. A lost SSH session does not
 stop the run. SIGTERM during or after the update, or a node that is shutting
@@ -836,15 +840,28 @@ backup_volid_from_log() { # logfile before-list
   echo "$volid"
 }
 
+# vzdump mails or notifies for every backup, successful ones too. These options
+# (PVE 8.1 on) leave it to report failures only, by mail. There is no per-call
+# way to keep its notification targets for failures and drop the successes.
+quiet_vzdump() { # sets QUIET
+  QUIET=()
+  [[ "$(pveversion 2>/dev/null)" =~ ^pve-manager/([0-9]+)\.([0-9]+) ]] || return 0
+  ((BASH_REMATCH[1] > 8 || (BASH_REMATCH[1] == 8 && BASH_REMATCH[2] >= 1))) || return 0
+  QUIET=(--notification-mode legacy-sendmail --mailnotification failure)
+  # Without an address this mode sends nothing, not even failures.
+  grep -Eqs '^[[:space:]]*mailto[[:space:]]*:' "$VZDUMP_CONF" || QUIET+=(--mailto root)
+}
+
 do_backup() {
   local before rc=0 log=$RUN_DIR/vzdump.log
   before=$(list_backups)
   say "Backing up $VMID to '$STORAGE' (stop mode, the LXC is down while it runs)"
   local protect=()
   ((PROTECT)) && protect=(--protected 1)
+  quiet_vzdump
   FORWARD_INT=1
   shielded "$log" vzdump "$VMID" --mode stop --storage "$STORAGE" --compress zstd --remove 0 --stdexcludes 0 \
-    --notes-template "{{guestname}} - $BACKUP_MARK ${RUN_DIR##*/}" "${protect[@]}" || rc=$?
+    --notes-template "{{guestname}} - $BACKUP_MARK ${RUN_DIR##*/}" "${protect[@]}" "${QUIET[@]}" || rc=$?
   FORWARD_INT=0
   if ((rc == 0)) && ! BACKUP_VOLID=$(backup_volid_from_log "$log" "$before"); then
     say "vzdump reported success, but its archive cannot be identified on '$STORAGE'"
@@ -1114,19 +1131,27 @@ require_node() {
 }
 
 # Minutes since Monday 00:00 (local time) at which this node's enabled vzdump
-# jobs start, one per line. Fails if a schedule cannot be read.
+# jobs start, one per line. A schedule that cannot be read gives a line
+# "!schedule: reason" and status 1; the others are still printed.
 backup_starts() {
-  local schedule after json starts now i
+  local schedule after json starts now i err why rc=0
   [[ -e "$JOBS_CFG" ]] || return 0
-  [[ -r "$JOBS_CFG" ]] || return 1
+  [[ -r "$JOBS_CFG" ]] || {
+    echo "!all: cannot read $JOBS_CFG"
+    return 1
+  }
+  err=$(mktemp) || return 1
   now=$(date +%s)
   while IFS= read -r schedule; do
-    after=$now
+    after=$now why=""
     # 100 events a call (the API's limit), until a week is covered.
     # More than 1000 starts a week leaves no clear time anyway.
     for ((i = 0; i < 10; i++)); do
       json=$(pvesh get /cluster/jobs/schedule-analyze --schedule "$schedule" \
-        --starttime "$after" --iterations 100 --output-format json 2>/dev/null) || return 1
+        --starttime "$after" --iterations 100 --output-format json 2>"$err" </dev/null) || {
+        why="pvesh: $(grep -m1 . "$err" || echo "exit status only")"
+        break
+      }
       starts=$(perl -MJSON::PP -e '
         my $last = 0;
         for (@{ decode_json(do { local $/; <STDIN> }) }) {
@@ -1134,11 +1159,18 @@ backup_starts() {
           print(((($wday + 6) % 7) * 1440 + $hour * 60 + $min), "\n");
           $last = $_->{timestamp};
         }
-        print "last $last\n";' <<<"$json") || return 1
+        print "last $last\n";' <<<"$json" 2>"$err") || {
+        why="unreadable answer: $(grep -m1 . "$err")"
+        break
+      }
       after=$(sed -n 's/^last //p' <<<"$starts")
       grep -v '^last ' <<<"$starts"
       ((after > 0 && after < now + 604800)) || break
     done
+    [[ -z "$why" ]] || {
+      echo "!'$schedule': $why"
+      rc=1
+    }
   done < <(awk -v node="$(hostname -s 2>/dev/null)" '
     function flush() { if (job && on && schedule != "" && (only == "" || only == node)) print schedule }
     /^[^ \t]/ { flush(); job = ($1 == "vzdump:"); on = 1; schedule = ""; only = "" }
@@ -1146,6 +1178,8 @@ backup_starts() {
     /^[ \t]+enabled[ \t]+0/ { on = 0 }
     /^[ \t]+node[ \t]/ { only = $2 }
     END { flush() }' "$JOBS_CFG" | sort -u)
+  rm -f "$err"
+  return "$rc"
 }
 
 # Sets STARTS, once per run: each pvesh call takes a second or so.
@@ -1154,6 +1188,8 @@ load_backup_starts() {
   echo "Reading backup job times..." >&2
   STARTS_RC=0
   STARTS=$(backup_starts) || STARTS_RC=1
+  STARTS_FAILED=$(sed -n 's/^!//p' <<<"$STARTS")
+  STARTS=$(grep -v '^!' <<<"$STARTS")
   return "$STARTS_RC"
 }
 
@@ -1219,8 +1255,10 @@ valid_time() { [[ "$1" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]]; }
 check_time_against_backups() {
   local why other
   if ! load_backup_starts; then
-    echo "WARNING: could not read the backup job times; check that $RUN_AT is clear of them"
-    return 0
+    while IFS= read -r why; do
+      echo "WARNING: could not read the backup job times of schedule $why"
+    done <<<"${STARTS_FAILED:-all: no temporary file}"
+    echo "WARNING: check that $RUN_AT is clear of those jobs"
   fi
   why=$(conflict "$(minutes "$RUN_AT")" "$DAYS" "$STARTS") || return 0
   other=$(free_time "$(minutes "$RUN_AT")" "$DAYS" "$STARTS") || other=""
@@ -1334,15 +1372,21 @@ check_install_path() {
   own_copy "$INSTALL_PATH" && return 0
   if [[ ! -d "$INSTALL_PATH" ]] && on_terminal; then
     whiptail --backtitle "$BACKTITLE" --title "$TITLE" --defaultno --yesno \
-      "$INSTALL_PATH exists and was not installed by --install-schedule.\n\nReplace it? Its content is lost, and --remove-schedule then deletes the file." 14 70 &&
+      "$INSTALL_PATH exists and was not installed by --install-schedule.\n\nYes REPLACES that file: its content is lost. Removing the schedule later DELETES it.\n\nReplace it?" 15 70 &&
       return 0
   fi
   echo "NOTHING CHANGED - $INSTALL_PATH exists and was not installed by --install-schedule. Move it away, or set LSU_INSTALL_PATH to another path." >&2
   exit "$EX_REFUSED"
 }
 
+# Prints a change of the schedule and keeps it in the log folder.
+schedule_log() { # line
+  echo "$1"
+  echo "$(date '+%F %T') $1" >>"$LOG_ROOT/schedule.log" || echo "WARNING: cannot write $LOG_ROOT/schedule.log"
+}
+
 install_schedule() {
-  local id why type text day cron_days="" list status n=0
+  local id why type text day cron_days="" list status n=0 action=installed
   require_node
   clean_days "$DAYS" || {
     echo "NOTHING CHANGED - bad --days '$DAYS'" >&2
@@ -1387,6 +1431,7 @@ install_schedule() {
     exit "$EX_REFUSED"
   }
   mkdir -p "$LOG_ROOT" || install_failed
+  [[ ! -e "$SCHEDULE_CONF" ]] || action=replaced
   # Running from an installed copy, the text has the marker already.
   text=${text/$'\n'"$INSTALL_MARK"$'\n'/$'\n'}
   printf '%s\n%s\n%s\n' "${text%%$'\n'*}" "$INSTALL_MARK" "${text#*$'\n'}" |
@@ -1411,12 +1456,12 @@ $((10#${RUN_AT#*:})) $((10#${RUN_AT%:*})) * * $cron_days root $INSTALL_PATH --sc
 CRON
   write_templates || echo "WARNING: cannot write $TEMPLATE_DIR; notifications will be retried at run time"
   check_time_against_backups
-  echo "Schedule installed: LXC ${VMIDS[*]} on $DAYS at $RUN_AT, backups to '$STORAGE' (keep $KEEP)"
+  schedule_log "Schedule $action: LXC ${VMIDS[*]} on $DAYS at $RUN_AT, backups to '$STORAGE' (keep $KEEP)"
   echo "Script: $INSTALL_PATH  Logs: $LOG_ROOT"
 }
 
 remove_schedule() {
-  local script copy=()
+  local script copy=() was
   require_node
   if [[ ! -e "$CRON_FILE" && ! -e "$SCHEDULE_CONF" ]]; then
     echo "No schedule installed"
@@ -1429,12 +1474,15 @@ remove_schedule() {
   elif [[ -e "$script" || -L "$script" ]]; then
     echo "Left $script in place: it was not installed by --install-schedule"
   fi
+  was="LXC $(schedule_value VMIDS) on $(schedule_value DAYS) at $(schedule_value TIME), backups to '$(schedule_value STORAGE)'"
   rm -f "$CRON_FILE" "$SCHEDULE_CONF" "${copy[@]}" \
     "$TEMPLATE_DIR/lxc-safe-update-subject.txt.hbs" "$TEMPLATE_DIR/lxc-safe-update-body.txt.hbs" || {
     echo "FAILED to remove the schedule" >&2
     exit "$EX_REFUSED"
   }
-  echo "Schedule removed; logs are kept in $LOG_ROOT"
+  mkdir -p "$LOG_ROOT"
+  schedule_log "Schedule removed: $was"
+  echo "Logs are kept in $LOG_ROOT"
 }
 
 show_schedule() {
@@ -1535,9 +1583,12 @@ run_scheduled() {
 
 # The questions of "Set up a schedule". Fills the settings install_schedule reads.
 ask_schedule() {
-  local id status rest type why picked old items=() skipped="" starts free note list total n=0 name
+  local id status rest type why picked items=() skipped="" starts free note list total n=0 name summary
+  local names=() current="" intro="LXCs to update, one after another:"
   require_node
-  old=" $(schedule_value VMIDS) "
+  current=$(schedule_value VMIDS)
+  [[ -z "$current" ]] ||
+    intro="Scheduled now: $current on $(schedule_value DAYS) at $(schedule_value TIME)"$'\n'"$intro"
   echo "Reading the LXC list..." >&2
   list=$(pct list 2>/dev/null | awk '$2 == "running"')
   total=$(grep -c . <<<"$list")
@@ -1549,7 +1600,8 @@ ask_schedule() {
     if [[ -n "$why" ]]; then
       skipped+="$id $name: $why"$'\n'
     else
-      items+=("$id" "$name" "$([[ "$old" == *" $id "* ]] && echo ON || echo OFF)")
+      items+=("$id" "$name" OFF)
+      names[id]=$name
     fi
   done <<<"$list"
   progress_end
@@ -1560,7 +1612,7 @@ ask_schedule() {
     echo "NOTHING CHANGED - no LXC on this node can be updated" >&2
     exit "$EX_REFUSED"
   }
-  picked=$(checklist "LXCs to update, one after another:" 20 70 10 "${items[@]}") || cancelled
+  picked=$(checklist "$intro" 22 70 9 "${items[@]}") || cancelled
   read -r -d '' -a VMIDS <<<"$picked"
 
   items=()
@@ -1579,7 +1631,7 @@ ask_schedule() {
   picked=$(checklist "Days to run on:" 18 50 7 "${items[@]}") || cancelled
   clean_days "${picked//$'\n'/,}" || cancelled
 
-  load_backup_starts || STARTS=""
+  load_backup_starts || true # what could be read still counts
   starts=$STARTS
   free=$(free_time 240 "$DAYS" "$starts") || free=04:00
   note="Time of day (HH:MM, node time):"
@@ -1603,9 +1655,17 @@ ask_schedule() {
   NOTIFY_SUCCESS=0
   whiptail --backtitle "$BACKTITLE" --title "$TITLE" --defaultno --yesno \
     "Also send a notification when everything went well?" 10 60 && NOTIFY_SUCCESS=1
-  whiptail --backtitle "$BACKTITLE" --title "$TITLE" --yesno \
-    "Update LXC ${VMIDS[*]} on $DAYS at $RUN_AT?\n\nEach is backed up to '$STORAGE' first and is down meanwhile; a failed update is rolled back by restoring over the LXC." 14 70 ||
-    cancelled
+  # Days, time and storage come first: a long list scrolls.
+  summary="Days: $DAYS"$'\n'"Time: $RUN_AT"$'\n'"Storage: $STORAGE (keep $KEEP)"$'\n\n'"${#VMIDS[@]} LXC to update:"
+  for id in "${VMIDS[@]}"; do summary+=$'\n'"$id ${names[id]}"; done
+  summary+=$'\n\n'"Each is backed up first and is down meanwhile; a failed update is rolled back by restoring over the LXC."
+  local scroll=()
+  # A scrolling box starts in the text, where Enter does nothing.
+  if ((${#VMIDS[@]} > 8)); then
+    scroll=(--scrolltext)
+    summary="Arrows scroll the list. Tab to Yes or No, then Enter."$'\n'"$summary"
+  fi
+  whiptail --backtitle "$BACKTITLE" --title "$TITLE" "${scroll[@]}" --yesno "$summary" 22 70 || cancelled
 }
 
 # The menu shown when the script is started without saying what to do.
