@@ -40,6 +40,7 @@ SCHEDULE_CONF="${LSU_SCHEDULE_CONF:-/etc/lxc-safe-update/schedule.conf}"
 CRON_FILE="${LSU_CRON_FILE:-/etc/cron.d/lxc-safe-update}"
 INSTALL_PATH="${LSU_INSTALL_PATH:-/usr/local/sbin/lxc-safe-update}"
 JOBS_CFG="${LSU_JOBS_CFG:-/etc/pve/jobs.cfg}"
+LXC_CONF_DIR="${LSU_LXC_CONF_DIR:-/etc/pve/lxc}"
 TEMPLATE_DIR="${LSU_TEMPLATE_DIR:-/etc/pve/notification-templates/default}"
 VENDOR_TEMPLATES="${LSU_VENDOR_TEMPLATES:-/usr/share/pve-manager/templates/default}"
 LOCK_WAIT="${LSU_LOCK_WAIT:-7200}" # how long a scheduled run waits for a manual one
@@ -327,9 +328,7 @@ volume_guard() { # config-text
   return 0
 }
 
-# Prints why a forced restore is not safe, beyond the disks.
-state_guard() { # config-text
-  local snaps pending
+flag_guard() { # config-text
   [[ -z "$(conf_get "$1" lock)" ]] || {
     echo "$VMID is locked ($(conf_get "$1" lock))"
     return 1
@@ -338,6 +337,12 @@ state_guard() { # config-text
     echo "$VMID has protection enabled: Proxmox would refuse to restore over it"
     return 1
   }
+}
+
+# Prints why a forced restore is not safe, beyond the disks.
+state_guard() { # config-text
+  local snaps pending
+  flag_guard "$1" || return 1
   # A forced restore deletes the volumes, and their snapshots with them.
   snaps=$(pct listsnapshot "$VMID" 2>/dev/null) || {
     echo "cannot list the snapshots of $VMID"
@@ -427,6 +432,12 @@ can_protect() { # storage type
   [[ "$1" =~ ^(dir|nfs|cifs|cephfs|btrfs|glusterfs|pbs)$ ]]
 }
 
+excludes_paths() {
+  [[ -r "$VZDUMP_CONF" ]] && grep -Eq '^[[:space:]]*exclude-path[[:space:]]*:' "$VZDUMP_CONF"
+}
+
+mac_of() { sed -n 's/.*hwaddr=\([0-9A-Fa-f:]*\).*/\1/p' <<<"$1"; }
+
 # Refuses an LXC that could not be updated and restored safely.
 check_lxc() {
   local conf why
@@ -442,7 +453,7 @@ check_lxc() {
 
   why=$(state_guard "$conf") || refuse "$why"
 
-  if [[ -r "$VZDUMP_CONF" ]] && grep -Eq '^[[:space:]]*exclude-path[[:space:]]*:' "$VZDUMP_CONF"; then
+  if excludes_paths; then
     refuse "$VZDUMP_CONF sets exclude-path: excluded files would be lost by a restore"
   fi
 
@@ -453,7 +464,7 @@ check_lxc() {
   [[ "$(conf_get "$conf" unprivileged)" == 1 ]] && UNPRIVILEGED=1
   local net0
   net0=$(conf_get "$conf" net0)
-  HWADDR=$(sed -n 's/.*hwaddr=\([0-9A-Fa-f:]*\).*/\1/p' <<<"$net0")
+  HWADDR=$(mac_of "$net0")
   NET_NAME=$(sed -n 's/^\(.*,\)\{0,1\}name=\([A-Za-z0-9._-]*\).*/\2/p' <<<"$net0")
   NET_NAME=${NET_NAME:-eth0}
   # The MAC is how a rollback knows it is still the same LXC.
@@ -483,6 +494,7 @@ preflight() {
     flock -s -n 8 || refuse "a scheduled lxc-safe-update run is active"
   fi
 
+  say "Pre-checking $VMID..."
   check_lxc
 
   type=$(storage_type "$STORAGE")
@@ -496,20 +508,43 @@ preflight() {
   fi
 }
 
-# Prints why an LXC would be refused; nothing if it would not.
-check_as() { # vmid rundir
-  local VMID=$1 RUN_DIR=$2 LOG=""
-  check_lxc
+# The refusals of check_lxc for a schedule's LXC list and setup. Every pct call
+# takes seconds on a busy node, so this reads the config file and uses
+# lxc-attach. The run itself still does check_lxc.
+quick_check() { # vmid status
+  local VMID=$1 LOG="" CHECK_KIND="" file=$LXC_CONF_DIR/$1.conf conf why snaps
+  read_config
+  [[ -n "$2" ]] || refuse "it does not exist on this node"
+  [[ "$2" == running ]] || refuse "LXC $VMID is not running"
+  [[ -r "$file" ]] || refuse "cannot read the config of $VMID"
+  conf=$(sed '/^\[/,$d' "$file") # what follows is snapshots and pending changes
+  [[ "$(conf_get "$conf" template)" != 1 ]] || refuse "$VMID is a template"
+  why=$(volume_guard "$conf" 2>/dev/null) || refuse "$why"
+  why=$(flag_guard "$conf") || refuse "$why"
+  snaps=$(sed -n 's/^\[\([^]:]*\)\]$/\1/p' "$file" | tr '\n' ' ')
+  [[ -z "$snaps" ]] || refuse "$VMID has snapshots ($snaps): a restore would delete them"
+  ! sed -n '/^\[pve:pending\]$/,/^\[/{/^[a-z]/p}' "$file" | grep -q . ||
+    refuse "$VMID has pending config changes; reboot the LXC first"
+  ! excludes_paths || refuse "$VZDUMP_CONF sets exclude-path: excluded files would be lost by a restore"
+  [[ -n "$(mac_of "$(conf_get "$conf" net0)")" ]] || refuse "$VMID has no net0 MAC address"
+  timeout 10 lxc-attach -n "$VMID" -- test -x /usr/bin/update </dev/null >/dev/null 2>&1 ||
+    refuse "$VMID has no /usr/bin/update"
 }
 
-why_refused() { # vmid
-  local dir out
-  dir=$(mktemp -d) || return 1
-  if ! out=$(check_as "$1" "$dir" 2>&1); then
+# Prints why an LXC would be refused; nothing if it would not.
+why_refused() { # vmid status
+  local out
+  if ! out=$(quick_check "$1" "$2" 2>&1); then
     sed -n 's/^RESULT: NOTHING CHANGED - \(.*\) (vmid .*/\1/p' <<<"$out"
   fi
-  rm -rf "$dir"
 }
+
+# One line that each step overwrites on a terminal; progress_end keeps the last.
+progress() {
+  if [[ -t 2 ]]; then printf '\r\033[K%s' "$*" >&2; else echo "$*" >&2; fi
+}
+
+progress_end() { [[ ! -t 2 ]] || echo >&2; }
 
 # ---------------------------------------------------------- health check ----
 
@@ -770,6 +805,7 @@ check_update_source() {
   local text
   text=$(ct_exec cat /usr/bin/update)
   [[ "$text" == *community-scripts* ]] || return 0
+  say "Checking that $VMID can download its update..."
   [[ -n "$SLUG" ]] || fetch_app_script || refuse "cannot find the community-scripts script of this LXC"
   ct_exec curl -fsSL --max-time 15 -o /dev/null "$RAW_BASE/$SLUG.sh" ||
     refuse "the LXC cannot download $RAW_BASE/$SLUG.sh"
@@ -1035,6 +1071,7 @@ ask_missing() {
   fi
   ASKED=1
   if [[ -z "$VMID" ]]; then
+    echo "Reading the LXC list..." >&2
     while read -r id status rest; do
       [[ "$status" == running ]] && items+=("$id" "${rest##* }")
     done < <(pct list 2>/dev/null)
@@ -1047,6 +1084,7 @@ ask_missing() {
   fi
   if [[ -z "$STORAGE" ]]; then
     items=()
+    echo "Reading the backup storages..." >&2
     while read -r id type status rest; do
       [[ "$status" == active ]] && items+=("$id" "$type")
     done < <(pvesm status --content backup 2>/dev/null)
@@ -1085,7 +1123,8 @@ backup_starts() {
   while IFS= read -r schedule; do
     after=$now
     # 100 events a call (the API's limit), until a week is covered.
-    for ((i = 0; i < 25; i++)); do
+    # More than 1000 starts a week leaves no clear time anyway.
+    for ((i = 0; i < 10; i++)); do
       json=$(pvesh get /cluster/jobs/schedule-analyze --schedule "$schedule" \
         --starttime "$after" --iterations 100 --output-format json 2>/dev/null) || return 1
       starts=$(perl -MJSON::PP -e '
@@ -1106,7 +1145,16 @@ backup_starts() {
     /^[ \t]+schedule[ \t]/ { sub(/^[ \t]+schedule[ \t]+/, ""); schedule = $0 }
     /^[ \t]+enabled[ \t]+0/ { on = 0 }
     /^[ \t]+node[ \t]/ { only = $2 }
-    END { flush() }' "$JOBS_CFG")
+    END { flush() }' "$JOBS_CFG" | sort -u)
+}
+
+# Sets STARTS, once per run: each pvesh call takes a second or so.
+load_backup_starts() {
+  [[ -z "${STARTS_RC:-}" ]] || return "$STARTS_RC"
+  echo "Reading backup job times..." >&2
+  STARTS_RC=0
+  STARTS=$(backup_starts) || STARTS_RC=1
+  return "$STARTS_RC"
 }
 
 day_index() { # name
@@ -1169,13 +1217,13 @@ clean_days() { # "mon,thu" | daily
 valid_time() { [[ "$1" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]]; }
 
 check_time_against_backups() {
-  local starts why other
-  if ! starts=$(backup_starts); then
+  local why other
+  if ! load_backup_starts; then
     echo "WARNING: could not read the backup job times; check that $RUN_AT is clear of them"
     return 0
   fi
-  why=$(conflict "$(minutes "$RUN_AT")" "$DAYS" "$starts") || return 0
-  other=$(free_time "$(minutes "$RUN_AT")" "$DAYS" "$starts") || other=""
+  why=$(conflict "$(minutes "$RUN_AT")" "$DAYS" "$STARTS") || return 0
+  other=$(free_time "$(minutes "$RUN_AT")" "$DAYS" "$STARTS") || other=""
   echo "WARNING: $why.${other:+ A clear time: $other}"
 }
 
@@ -1294,7 +1342,7 @@ check_install_path() {
 }
 
 install_schedule() {
-  local id why type text day cron_days=""
+  local id why type text day cron_days="" list status n=0
   require_node
   clean_days "$DAYS" || {
     echo "NOTHING CHANGED - bad --days '$DAYS'" >&2
@@ -1306,22 +1354,24 @@ install_schedule() {
       exit "$EX_REFUSED"
     }
   fi
+  echo "Checking the backup storage..." >&2
   type=$(storage_type "$STORAGE")
   can_protect "$type" || {
     echo "NOTHING CHANGED - storage '$STORAGE' is not available or cannot protect backups" >&2
     exit "$EX_REFUSED"
   }
+  list=$(pct list 2>/dev/null)
   for id in "${VMIDS[@]}"; do
-    if [[ -z "$(VMID=$id ct_status)" ]]; then
-      why="it does not exist on this node"
-    else
-      why=$(why_refused "$id")
-    fi
+    progress "Checking $id ($((++n))/${#VMIDS[@]})"
+    status=$(awk -v id="$id" '$1 == id {print $2}' <<<"$list")
+    why=$(why_refused "$id" "$status")
     [[ -z "$why" ]] || {
+      progress_end
       echo "NOTHING CHANGED - LXC $id would be refused: $why" >&2
       exit "$EX_REFUSED"
     }
   done
+  progress_end
   text=$(own_text) || {
     echo "NOTHING CHANGED - cannot read this script to install it; download it to a file and run that" >&2
     exit "$EX_REFUSED"
@@ -1485,18 +1535,24 @@ run_scheduled() {
 
 # The questions of "Set up a schedule". Fills the settings install_schedule reads.
 ask_schedule() {
-  local id status rest type why picked old items=() skipped="" starts free note
+  local id status rest type why picked old items=() skipped="" starts free note list total n=0 name
   require_node
   old=" $(schedule_value VMIDS) "
+  echo "Reading the LXC list..." >&2
+  list=$(pct list 2>/dev/null | awk '$2 == "running"')
+  total=$(grep -c . <<<"$list")
   while read -r id status rest; do
-    [[ "$status" == running ]] || continue
-    why=$(why_refused "$id")
+    [[ -n "$id" ]] || continue
+    name=${rest##* }
+    progress "Checking $id $name ($((++n))/$total)"
+    why=$(why_refused "$id" "$status")
     if [[ -n "$why" ]]; then
-      skipped+="$id ${rest##* }: $why"$'\n'
+      skipped+="$id $name: $why"$'\n'
     else
-      items+=("$id" "${rest##* }" "$([[ "$old" == *" $id "* ]] && echo ON || echo OFF)")
+      items+=("$id" "$name" "$([[ "$old" == *" $id "* ]] && echo ON || echo OFF)")
     fi
-  done < <(pct list 2>/dev/null)
+  done <<<"$list"
+  progress_end
   [[ -z "$skipped" ]] ||
     whiptail --backtitle "$BACKTITLE" --title "$TITLE" --scrolltext --msgbox \
       "Left out, a run would refuse them:"$'\n\n'"$skipped" 20 76 || cancelled
@@ -1508,6 +1564,7 @@ ask_schedule() {
   read -r -d '' -a VMIDS <<<"$picked"
 
   items=()
+  echo "Reading the backup storages..." >&2
   while read -r id type status rest; do
     [[ "$status" == active ]] && can_protect "$type" && items+=("$id" "$type")
   done < <(pvesm status --content backup 2>/dev/null)
@@ -1522,7 +1579,8 @@ ask_schedule() {
   picked=$(checklist "Days to run on:" 18 50 7 "${items[@]}") || cancelled
   clean_days "${picked//$'\n'/,}" || cancelled
 
-  starts=$(backup_starts) || starts=""
+  load_backup_starts || STARTS=""
+  starts=$STARTS
   free=$(free_time 240 "$DAYS" "$starts") || free=04:00
   note="Time of day (HH:MM, node time):"
   while :; do
@@ -1732,6 +1790,7 @@ main() {
   preflight
   abort_if_interrupted
 
+  say "Detecting the health check and taking a baseline..."
   if ! detect_check; then
     abort_if_interrupted
     refuse "no working health check found${CHECK_SOURCE:+ ($CHECK_SOURCE)}. Add a line for $VMID to ${CONFIG:-$DEFAULT_CONFIG}"
