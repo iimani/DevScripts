@@ -1013,6 +1013,18 @@ choose() { # prompt tag item...
   whiptail --backtitle "$BACKTITLE" --title "$TITLE" --menu "$1" 20 70 12 "${@:2}" 3>&1 1>&2 2>&3
 }
 
+# Enter does not tick, so an OK with nothing ticked asks again; Cancel and Esc fail.
+checklist() { # prompt height width rows item...
+  local picked note=""
+  while :; do
+    picked=$(whiptail --backtitle "$BACKTITLE" --title "$TITLE" --separate-output --checklist \
+      "$1"$'\n'"Space to tick, Enter for OK$note" "${@:2}" 3>&1 1>&2 2>&3) || return 1
+    [[ -z "$picked" ]] || break
+    note=$'\n'"Tick at least one with Space, then OK"
+  done
+  printf '%s\n' "$picked"
+}
+
 # Only ever called on a terminal (parse_args refuses otherwise).
 ask_missing() {
   local id status rest type items=()
@@ -1492,10 +1504,8 @@ ask_schedule() {
     echo "NOTHING CHANGED - no LXC on this node can be updated" >&2
     exit "$EX_REFUSED"
   }
-  picked=$(whiptail --backtitle "$BACKTITLE" --title "$TITLE" --separate-output --checklist \
-    "LXCs to update, one after another:" 20 70 12 "${items[@]}" 3>&1 1>&2 2>&3) || cancelled
+  picked=$(checklist "LXCs to update, one after another:" 20 70 10 "${items[@]}") || cancelled
   read -r -d '' -a VMIDS <<<"$picked"
-  ((${#VMIDS[@]})) || cancelled
 
   items=()
   while read -r id type status rest; do
@@ -1509,8 +1519,7 @@ ask_schedule() {
 
   items=()
   for id in "${DAY_NAMES[@]}"; do items+=("$id" "" OFF); done
-  picked=$(whiptail --backtitle "$BACKTITLE" --title "$TITLE" --separate-output --checklist \
-    "Days to run on:" 18 50 7 "${items[@]}" 3>&1 1>&2 2>&3) || cancelled
+  picked=$(checklist "Days to run on:" 18 50 7 "${items[@]}") || cancelled
   clean_days "${picked//$'\n'/,}" || cancelled
 
   starts=$(backup_starts) || starts=""
