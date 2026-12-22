@@ -806,13 +806,22 @@ detect_check() {
 # A community-scripts update downloads its script first. If the LXC cannot, the
 # update would fail and cost a needless rollback.
 check_update_source() {
-  local text
+  local text url out code why rc=0
   text=$(ct_exec cat /usr/bin/update)
   [[ "$text" == *community-scripts* ]] || return 0
   say "Checking that $VMID can download its update..."
-  [[ -n "$SLUG" ]] || fetch_app_script || refuse "cannot find the community-scripts script of this LXC"
-  ct_exec curl -fsSL --max-time 15 -o /dev/null "$RAW_BASE/$SLUG.sh" ||
-    refuse "the LXC cannot download $RAW_BASE/$SLUG.sh"
+  [[ -n "$SLUG" ]] || fetch_app_script || [[ -n "$SLUG" ]] ||
+    refuse "cannot find the community-scripts script of this LXC"
+  url=$RAW_BASE/$SLUG.sh
+  # Not ct_exec: curl's own error message is wanted.
+  out=$(timeout 30 pct exec "$VMID" -- curl -sSL --max-time 15 -o /dev/null -w '\n%{http_code}' "$url" </dev/null 2>&1) || rc=$?
+  code=${out##*$'\n'}
+  ((rc == 0)) && [[ "$code" == 2?? ]] && return 0
+  [[ "$code" != 404 ]] ||
+    refuse "no community-scripts script named $SLUG (HTTP 404): this LXC was not installed by community-scripts or the app was renamed or removed; its update command cannot work"
+  why="HTTP $code"
+  ((rc == 0)) || why=$(grep -m1 '^curl:' <<<"$out" || echo "exit $rc")
+  refuse "network problem: the LXC cannot download $url ($why)"
 }
 
 # ---------------------------------------------------------------- backup ----
