@@ -46,6 +46,8 @@ LOCK_WAIT="${LSU_LOCK_WAIT:-7200}" # how long a scheduled run waits for a manual
 
 SELF=${BASH_SOURCE[0]:-} # empty under bash -c
 BACKUP_MARK="lxc-safe-update before update"
+# Second line of the copy a schedule runs; only a file with it is replaced or removed unasked.
+INSTALL_MARK="# lxc-safe-update: installed by --install-schedule"
 DAY_NAMES=(mon tue wed thu fri sat sun)
 
 STORAGE=""
@@ -133,6 +135,9 @@ Schedule:
                          LIST is like mon,thu or daily. Also takes --keep,
                          --config, both timeouts and --notify-success. On a
                          terminal, without these, it asks. Replaces a schedule.
+                         Copies this script to /usr/local/sbin/lxc-safe-update
+                         (LSU_INSTALL_PATH). Another file there is kept unless
+                         you confirm on a terminal.
   --show-schedule
   --remove-schedule      logs are kept
   --scheduled            what cron calls: update the scheduled LXCs in turn
@@ -1255,6 +1260,27 @@ own_text() {
   printf '%s\n' "$text"
 }
 
+# A copy an earlier --install-schedule wrote, and not something put there since.
+own_copy() { # path
+  [[ -f "$1" && ! -L "$1" && "$(sed -n 2p "$1" 2>/dev/null)" == "$INSTALL_MARK" ]]
+}
+
+check_install_path() {
+  [[ "$INSTALL_PATH" =~ ^/[^[:space:]%]*[^[:space:]%/]$ ]] || {
+    echo "NOTHING CHANGED - LSU_INSTALL_PATH must be an absolute file path without spaces or %" >&2
+    exit "$EX_REFUSED"
+  }
+  [[ -e "$INSTALL_PATH" || -L "$INSTALL_PATH" ]] || return 0
+  own_copy "$INSTALL_PATH" && return 0
+  if [[ ! -d "$INSTALL_PATH" ]] && on_terminal; then
+    whiptail --backtitle "$BACKTITLE" --title "$TITLE" --defaultno --yesno \
+      "$INSTALL_PATH exists and was not installed by --install-schedule.\n\nReplace it? Its content is lost, and --remove-schedule then deletes the file." 14 70 &&
+      return 0
+  fi
+  echo "NOTHING CHANGED - $INSTALL_PATH exists and was not installed by --install-schedule. Move it away, or set LSU_INSTALL_PATH to another path." >&2
+  exit "$EX_REFUSED"
+}
+
 install_schedule() {
   local id why type text day cron_days=""
   require_node
@@ -1288,6 +1314,7 @@ install_schedule() {
     echo "NOTHING CHANGED - cannot read this script to install it; download it to a file and run that" >&2
     exit "$EX_REFUSED"
   }
+  check_install_path
   for day in ${DAYS//,/ }; do
     cron_days+=${cron_days:+,}$(($(day_index "$day") + 1))
   done
@@ -1298,7 +1325,10 @@ install_schedule() {
     exit "$EX_REFUSED"
   }
   mkdir -p "$LOG_ROOT" || install_failed
-  printf '%s\n' "$text" | put_file "$INSTALL_PATH" 755 || install_failed
+  # Running from an installed copy, the text has the marker already.
+  text=${text/$'\n'"$INSTALL_MARK"$'\n'/$'\n'}
+  printf '%s\n%s\n%s\n' "${text%%$'\n'*}" "$INSTALL_MARK" "${text#*$'\n'}" |
+    put_file "$INSTALL_PATH" 755 || install_failed
   put_file "$SCHEDULE_CONF" 600 <<CONF || install_failed
 # lxc-safe-update schedule; change it with --install-schedule
 VMIDS=${VMIDS[*]}
@@ -1310,6 +1340,7 @@ CONFIG=$CONFIG
 UPDATE_TIMEOUT=$UPDATE_TIMEOUT
 HEALTH_TIMEOUT=$HEALTH_TIMEOUT
 NOTIFY_SUCCESS=$NOTIFY_SUCCESS
+INSTALLED=$INSTALL_PATH
 CONF
   put_file "$CRON_FILE" 644 <<CRON || install_failed
 # lxc-safe-update schedule; remove it with --remove-schedule
@@ -1323,12 +1354,20 @@ CRON
 }
 
 remove_schedule() {
+  local script copy=()
   require_node
   if [[ ! -e "$CRON_FILE" && ! -e "$SCHEDULE_CONF" ]]; then
     echo "No schedule installed"
     return 0
   fi
-  rm -f "$CRON_FILE" "$SCHEDULE_CONF" "$INSTALL_PATH" \
+  script=$(schedule_value INSTALLED) # LSU_INSTALL_PATH may differ by now
+  script=${script:-$INSTALL_PATH}
+  if own_copy "$script"; then
+    copy=("$script")
+  elif [[ -e "$script" || -L "$script" ]]; then
+    echo "Left $script in place: it was not installed by --install-schedule"
+  fi
+  rm -f "$CRON_FILE" "$SCHEDULE_CONF" "${copy[@]}" \
     "$TEMPLATE_DIR/lxc-safe-update-subject.txt.hbs" "$TEMPLATE_DIR/lxc-safe-update-body.txt.hbs" || {
     echo "FAILED to remove the schedule" >&2
     exit "$EX_REFUSED"
