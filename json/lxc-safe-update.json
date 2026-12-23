@@ -1,0 +1,51 @@
+{
+  "name": "PVE LXC Safe Update",
+  "slug": "lxc-safe-update",
+  "categories": [
+    1
+  ],
+  "date_created": "2026-12-22",
+  "type": "pve",
+  "platforms": ["pve"],
+  "architectures": ["amd64"],
+  "updateable": false,
+  "privileged": false,
+  "interface_port": null,
+  "documentation": "https://pve.proxmox.com/wiki/Backup_and_Restore",
+  "website": "https://community-scripts.org",
+  "repository": null,
+  "logo": "https://cdn.jsdelivr.net/gh/selfhst/icons@main/webp/proxmox.webp",
+  "description": "Updates the app in one LXC on a Proxmox VE host, checks that it still answers as it did before, and restores the backup taken just before if the update or the check fails. It can also run on a weekly schedule for several LXCs and notify you through Proxmox when one fails.",
+  "install_methods": [
+    {
+      "type": "default",
+      "script": "tools/pve/lxc-safe-update.sh",
+      "config_path": "/etc/lxc-safe-update/checks.conf",
+      "resources": {
+        "cpu": null,
+        "ram": null,
+        "hdd": null,
+        "os": null,
+        "version": "PVE 8.x"
+      }
+    }
+  ],
+  "default_credentials": {
+    "username": null,
+    "password": null
+  },
+  "notes": [
+    {
+      "text": "Run as root on the LXC's node. Try --dry-run before scheduling: it shows the health check and changes nothing. Results are in the journal: journalctl -t lxc-safe-update",
+      "type": "info"
+    },
+    {
+      "text": "A failed update is rolled back with a forced restore over the LXC; bind mounts and external data are not. Its backups are protected, and it removes its own older ones (keeps 2).",
+      "type": "warning"
+    },
+    {
+      "text": "An automatic health check only shows that something answers. For apps you care about, add a line with text= to /etc/lxc-safe-update/checks.conf.",
+      "type": "info"
+    }
+  ]
+}
