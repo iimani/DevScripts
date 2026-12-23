@@ -66,6 +66,10 @@ RUN_AT=""
 NOTIFY_SUCCESS=0
 STOP=0
 
+JOURNAL=0 # 1 once a real run of one LXC has begun: finish then logs its result
+CT_NAME=""
+REASON="" # for the journal, where the RESULT line does not say why
+
 RUN_DIR=""
 LOG=""
 INTERRUPTED=0
@@ -188,6 +192,10 @@ Exit codes:
 
 Logs: /var/log/lxc-safe-update/<vmid>-<time>-<pid>/
       /var/log/lxc-safe-update/scheduled-<time>-<pid>.log and cron.log
+
+The main lines also go to the system journal: journalctl -t lxc-safe-update
+There is one result=... line per LXC, the start of each update and of each
+scheduled run, and schedule changes. A dry run is not logged.
 USAGE
 }
 
@@ -198,6 +206,44 @@ say() {
   printf '%s%s%s\n' "${SAY_COLOR:-}" "$*" "${SAY_COLOR:+$CL}" 2>/dev/null
   [[ -n "$LOG" ]] && printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"
   return 0
+}
+
+# ---------------------------------------------------------------- journal ----
+
+# One line to the system journal. The files keep the details, so a missing,
+# failing or hanging logger is ignored.
+journal() { # priority message
+  local line=${2//[[:cntrl:]]/ }
+  { timeout -k 1 5 logger -t lxc-safe-update -p "user.$1" -- "$line" </dev/null >/dev/null 2>&1 7>&- 8>&- 9>&-; } 2>/dev/null
+  return 0
+}
+
+# The hostname from the config file: no pct call, which is slow on a busy node.
+ct_name() { # vmid
+  local name
+  name=$(sed -n '/^\[/q; s/^hostname: //p' "$LXC_CONF_DIR/$1.conf" 2>/dev/null | head -n1)
+  name=${name//[^A-Za-z0-9._-]/_}
+  echo "${name:0:64}"
+}
+
+# The one result line of an LXC.
+journal_result() { # code vmid name reason log
+  local result priority=err reason=${4//[[:cntrl:]]/ }
+  case "$1" in
+  "$EX_OK") result=updated priority=info ;;
+  "$EX_SKIPPED") result=declined priority=warning ;;
+  "$EX_REFUSED") result=refused priority=warning ;;
+  "$EX_INTERRUPTED") result=interrupted priority=warning ;;
+  "$EX_BACKUP") result="backup-failed" ;;
+  "$EX_PRECHECK") result=not-back-after-backup ;;
+  "$EX_ROLLED_BACK") result=rolled-back ;;
+  "$EX_UNHEALTHY") result=rolled-back-unhealthy ;;
+  "$EX_ROLLBACK_FAILED") result=rollback-failed ;;
+  *) result=failed ;;
+  esac
+  reason=${reason//\"/\'}
+  reason=${reason//\\//}
+  journal "$priority" "result=$result vmid=$2 name=${3:--} exit=$1 reason=\"${reason:0:300}\" log=$5"
 }
 
 finish() { # code message
@@ -212,6 +258,7 @@ finish() { # code message
   case "$1" in
   "$EX_OK" | "$EX_SKIPPED" | "$EX_ROLLED_BACK") prune_own_backups ;;
   esac
+  ((JOURNAL)) && journal_result "$1" "$VMID" "$CT_NAME" "${REASON:-$2}" "$LOG"
   say "RESULT: $2 (vmid $VMID, exit $1${RUN_DIR:+, logs in $RUN_DIR})"
   exit "$1"
 }
@@ -996,6 +1043,7 @@ rollback_failed() {
   say "!!!   (if the LXC no longer exists, only the restore and start lines apply)"
   say "!!! Backup volume: $BACKUP_VOLID"
   ((RAISED)) && say "!!! CPU/RAM were raised for the update; if you do not restore: cores ${OLD_CORES:-unchanged}, memory ${OLD_MEMORY:-unchanged}"
+  REASON=${REASON:+$REASON; }$*
   finish "$EX_ROLLBACK_FAILED" "ROLLBACK FAILED - backup $BACKUP_VOLID"
 }
 
@@ -1013,6 +1061,7 @@ rollback() { # reason
   # From here the LXC is being replaced: nothing may stop us half way.
   ROLLING_BACK=1
   trap '' INT TERM QUIT
+  REASON=$1
   say "ROLLING BACK: $1"
   say "If this run dies, restore by hand with: $(restore_command)"
   save_journal
@@ -1051,10 +1100,11 @@ rollback() { # reason
   RAISED=0 # the config is the backed-up one again
 
   shielded "$RUN_DIR/pct.log" pct start "$VMID" ||
-    finish "$EX_UNHEALTHY" "ROLLED BACK but the LXC did not start - backup $BACKUP_VOLID"
+    REASON="$1; the LXC did not start after the restore" finish "$EX_UNHEALTHY" "ROLLED BACK but the LXC did not start - backup $BACKUP_VOLID"
   if wait_healthy; then
     finish "$EX_ROLLED_BACK" "ROLLED BACK - $1; restored $BACKUP_VOLID, app healthy"
   fi
+  REASON="$1; the app is not healthy after the restore"
   finish "$EX_UNHEALTHY" "ROLLED BACK but the app is NOT healthy - restored $BACKUP_VOLID"
 }
 
@@ -1392,6 +1442,7 @@ check_install_path() {
 schedule_log() { # line
   echo "$1"
   echo "$(date '+%F %T') $1" >>"$LOG_ROOT/schedule.log" || echo "WARNING: cannot write $LOG_ROOT/schedule.log"
+  journal info "$1"
 }
 
 install_schedule() {
@@ -1526,15 +1577,24 @@ run_scheduled() {
   LOG=$LOG_ROOT/scheduled-$(date +%Y%m%d-%H%M%S)-$$.log
   if ! load_schedule; then
     say "NOTHING CHANGED - no usable schedule in $SCHEDULE_CONF"
+    journal err "event=run-not-started reason=\"no usable schedule in $SCHEDULE_CONF\" log=$LOG"
     notify error "lxc-safe-update: scheduled run did not start" "No usable schedule in $SCHEDULE_CONF"
     exit "$EX_SCHEDULE"
   fi
 
   lock=$LOCK_DIR/lxc-safe-update
-  (umask 077 && : >>"$lock.lock" && : >>"$lock-scheduled.lock") || exit "$EX_REFUSED"
-  exec 7>>"$lock-scheduled.lock" 8>>"$lock.lock" || exit "$EX_REFUSED"
+  if ! (umask 077 && : >>"$lock.lock" && : >>"$lock-scheduled.lock") ||
+    ! exec 7>>"$lock-scheduled.lock" 8>>"$lock.lock"; then
+    journal err "event=run-not-started reason=\"cannot create or open the lock files\" log=$LOG"
+    exit "$EX_REFUSED"
+  fi
   if ! flock -n 7 || ! flock -w "$LOCK_WAIT" 8; then
     say "NOTHING CHANGED - another lxc-safe-update run is still active"
+    journal warning "event=run-start lxcs=${#VMIDS[@]} log=$LOG"
+    for id in "${VMIDS[@]}"; do
+      journal_result "$EX_REFUSED" "$id" "$(ct_name "$id")" "another lxc-safe-update run is still active" "$LOG"
+    done
+    journal err "event=run-end lxcs=${#VMIDS[@]} failed=${#VMIDS[@]} declined=0 log=$LOG"
     notify error "lxc-safe-update: scheduled run did not start" \
       "Another lxc-safe-update run was still active. Not updated: ${VMIDS[*]}"
     exit "$EX_SCHEDULE"
@@ -1544,11 +1604,13 @@ run_scheduled() {
   trap 'STOP=1' INT TERM QUIT
   [[ -z "$CONFIG" ]] || config=(--config "$CONFIG")
   say "Scheduled run: LXC ${VMIDS[*]}, backups to '$STORAGE'"
+  journal info "event=run-start lxcs=${#VMIDS[@]} log=$LOG"
   out=$LOG_ROOT/.scheduled-output
   for id in "${VMIDS[@]}"; do
     if ((STOP)); then
       failed=$((failed + 1))
       say "$id: NOT RUN - the scheduled run was stopped"
+      journal_result "$EX_INTERRUPTED" "$id" "$(ct_name "$id")" "not run: the scheduled run was stopped" "$LOG"
       body+="$id: NOT RUN - the scheduled run was stopped"$'\n'
       continue
     fi
@@ -1557,6 +1619,9 @@ run_scheduled() {
       --update-timeout "$UPDATE_TIMEOUT" --health-timeout "$HEALTH_TIMEOUT" "$id" >"$out" 2>&1 </dev/null || rc=$?
     cat "$out" 2>/dev/null
     result=$(sed -n 's/^RESULT: //p' "$out" | tail -n1)
+    # The child logs its result with its RESULT line; without one, this does.
+    [[ -n "$result" ]] ||
+      journal_result "$rc" "$id" "$(ct_name "$id")" "the update process ended without a result" "$LOG"
     case "$rc" in
     "$EX_OK") state=ok ;;
     "$EX_SKIPPED")
@@ -1578,6 +1643,10 @@ run_scheduled() {
   rm -f "$out"
 
   say "Done: ${#VMIDS[@]} LXC, $failed failed, $declined declined"
+  local priority=info
+  ((declined)) && priority=warning
+  ((failed)) && priority=err
+  journal "$priority" "event=run-end lxcs=${#VMIDS[@]} failed=$failed declined=$declined log=$LOG"
   body+=$'\n'"Summary log on the node: $LOG"
   if ((failed)); then
     notify error "lxc-safe-update: $failed of ${#VMIDS[@]} LXC failed" "$body"
@@ -1851,10 +1920,18 @@ main() {
   RUN_DIR="$LOG_ROOT/$VMID-$(date +%Y%m%d-%H%M%S)-$$"
   if ! mkdir -p "$LOG_ROOT" || ! mkdir -m 700 "$RUN_DIR"; then
     echo "cannot create $RUN_DIR" >&2
+    # A scheduled run logs this one itself, as its child gives no RESULT line.
+    ((DRY_RUN)) || [[ -n "${LSU_IN_SCHEDULE:-}" ]] ||
+      journal_result "$EX_REFUSED" "$VMID" "$(ct_name "$VMID")" "cannot create $RUN_DIR" -
     exit "$EX_REFUSED"
   fi
   LOG=$RUN_DIR/run.log
   say "lxc-safe-update $VMID$( ((DRY_RUN)) && echo ' (dry run)')"
+  if ((!DRY_RUN)); then
+    JOURNAL=1
+    CT_NAME=$(ct_name "$VMID")
+    journal info "event=start vmid=$VMID name=${CT_NAME:--} log=$LOG"
+  fi
 
   preflight
   abort_if_interrupted

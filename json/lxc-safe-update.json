@@ -36,7 +36,7 @@
   },
   "notes": [
     {
-      "text": "Run it as root on the node that hosts the LXC. Before scheduling an LXC, try --dry-run: it shows which health check it picked and changes nothing.",
+      "text": "Run as root on the LXC's node. Try --dry-run before scheduling: it shows the health check and changes nothing. Results are in the journal: journalctl -t lxc-safe-update",
       "type": "info"
     },
     {
